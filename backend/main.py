@@ -19,39 +19,69 @@ app.add_middleware(
 
 @app.post("/api/search")
 async def search(payload: dict = Body(...)):
-    query = payload.get("query", "")
-    if not query:
-        return []
-    query_embedding = store.generate_embedding(query)
-    filter_dict: Dict[str, Any] = None
+    query_text = payload.get("query", "")
+    case_id_from_url = payload.get("case_id")  # This is actually the citation
 
-    # Search with optional filtering
+    query_embedding = None
+
+    if case_id_from_url:
+        # 1. FIND THE REAL DB_ID: Query by metadata 'id' (the citation)
+        # We use .get with a 'where' filter because we don't know the hash-id yet
+        lookup = store.collection.get(
+            where={"citation": case_id_from_url},
+            include=["documents", "metadatas"]
+        )
+
+        if lookup['documents']:
+            # print(f"citation found: {lookup}")
+            # Found the anchor case!
+            doc_str = lookup['documents'][0]
+            doc = json.loads(doc_str) if isinstance(doc_str, str) else doc_str
+
+            # 2. PREPARE RICH TEXT: Use your FIPAC-aware function
+            rich_query = store.prepare_search_text(doc)
+            query_embedding = store.generate_embedding(rich_query)
+        else:
+            # print(f"citation not found: {case_id_from_url}")
+            # Fallback: if citation isn't found, just embed the citation string itself
+            query_embedding = store.generate_embedding(case_id_from_url)
+
+    else:
+        # print(f"did not find case: {query_text}")
+        # Standard text search from the main search bar
+        query_embedding = store.generate_embedding(query_text)
+
+    # 3. EXECUTE SIMILARITY SEARCH
     results = store.collection.query(
         query_embeddings=[query_embedding],
-        n_results=5,
-        where=filter_dict  # e.g., {"category_l1": "Labour Law"}
+        n_results=6,
+        include=["documents", "metadatas", "distances"]
     )
-    # raw = store.search_similar(query)
 
-    # We flatten the ChromaDB list-of-lists into a clean JSON for the Frontend
     formatted = []
-    docs = results['documents'][0]
-    distances = results['distances'][0]
-    metas = results['metadatas'][0]
+    for d, m, dist in zip(results['documents'][0], results['metadatas'][0], results['distances'][0]):
+        # Skip the case we are currently looking at
+        if m.get('citation') == case_id_from_url:
+            continue
 
-    for d, m in zip(docs, metas):
         data = json.loads(d) if isinstance(d, str) else d
         formatted.append({
-            "distance": distances,
-            "title": data.get('case_name', 'Untitled Case'),
-            "year": m.get('year', '2024'),
-            "cat": m.get('category_l1', 'General'),
-            "cat_l2": m.get('category_l2', 'N/A'),  # Added Level 2
-            "cat_l3": m.get('category_l3', 'N/A'),  # Added Level 3
-            "facts": data.get('sections', {}).get('facts', 'No facts available.'),
-            "conclusion": data.get('sections', {}).get('conclusion', 'No conclusion available.')
+            # This returns the citation for the next URL
+            "id": m.get('citation'),
+            "relevance": calculate_relevance(dist),
+            "title": data.get('case_name', 'Untitled'),
+            "year": m.get('year', 'N/A'),
+            "facts": data.get('sections', {}).get('facts', '')[:180] + "..."
         })
-    return formatted
+
+    return formatted[:5]
+
+
+def calculate_relevance(distance):
+    # ChromaDB distances: 0 is identical, >1 is different
+    # We map this to a 0-100% scale
+    score = max(0, 100 - (distance * 100))
+    return f"{round(score, 1)}%"
 
 
 @app.post("/api/discover")
@@ -95,11 +125,40 @@ async def discover(payload: dict = Body(...)):
             "court": meta.get("court"),
             "views": 0,
             "trending": False,
-            "date": date_str
+            "date": date_str,
+            "sections": data.get("sections")
         })
 
     rows.sort(key=lambda x: x["date"] or "", reverse=True)
     return rows
+
+
+@app.get("/api/case/{case_id}")
+async def get_case(case_id: str):
+    # Fetch by ID from ChromaDB
+    result = store.collection.get(ids=[case_id])
+
+    if not result['documents']:
+        return {"error": "Case not found"}
+
+    doc = json.loads(result['documents'][0])
+    meta = result['metadatas'][0]
+
+    # Structure it for the FIPAC view
+    sections = doc.get('sections', {})
+    return {
+        "id": case_id,
+        "title": doc.get('case_name', 'Untitled'),
+        "citation": meta.get('citation', 'N/A'),
+        "year": meta.get('year', 'N/A'),
+        "fipac": {
+            "facts": sections.get('facts', 'No facts indexed.'),
+            "issues": sections.get('issues', 'No issues indexed.'),
+            "principles": sections.get('principles', 'No principles indexed.'),
+            "application": sections.get('application', 'No application indexed.'),
+            "conclusion": sections.get('conclusion') or sections.get('order') or "No conclusion indexed."
+        }
+    }
 
 
 @app.get("/api/discovery")
